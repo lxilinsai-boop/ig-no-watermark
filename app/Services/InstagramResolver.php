@@ -1,0 +1,472 @@
+<?php
+
+namespace App\Services;
+
+use Illuminate\Support\Facades\Http;
+
+class InstagramResolver
+{
+    private const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    private const IG_APP_ID = '936619743392459';
+    private const GRAPHQL_DOC_IDS = ['8845758582119845', '10015901848480474'];
+
+    private const ALLOWED_CDN_SUFFIXES = [
+        'cdninstagram.com',
+        'fbcdn.net',
+        'instagram.com',
+        'instagr.am',
+        'akamaihd.net',
+    ];
+
+    public function isValidInstagramUrl(string $input): bool
+    {
+        $parts = parse_url($input);
+        if (!is_array($parts)) {
+            return false;
+        }
+        $scheme = strtolower($parts['scheme'] ?? '');
+        $host = strtolower($parts['host'] ?? '');
+
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            return false;
+        }
+
+        return $host === 'instagram.com'
+            || str_ends_with($host, '.instagram.com')
+            || $host === 'instagr.am'
+            || str_ends_with($host, '.instagr.am');
+    }
+
+    public function isAllowedMediaUrl(string $input): bool
+    {
+        $parts = parse_url($input);
+        if (!is_array($parts)) {
+            return false;
+        }
+        $scheme = strtolower($parts['scheme'] ?? '');
+        $host = strtolower($parts['host'] ?? '');
+
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            return false;
+        }
+
+        foreach (self::ALLOWED_CDN_SUFFIXES as $suffix) {
+            if ($host === $suffix || str_ends_with($host, '.' . $suffix)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function extractShortcode(string $url): ?string
+    {
+        $path = parse_url($url, PHP_URL_PATH) ?? '';
+        $segments = array_values(array_filter(explode('/', $path), fn ($s) => $s !== ''));
+
+        for ($i = 0; $i < count($segments); $i++) {
+            $seg = strtolower($segments[$i]);
+            if (in_array($seg, ['p', 'reel', 'reels', 'tv'], true) && isset($segments[$i + 1])) {
+                $code = trim($segments[$i + 1]);
+                if ($code !== '' && preg_match('/^[A-Za-z0-9_-]+$/', $code)) {
+                    return $code;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    public function resolve(string $targetUrl): array
+    {
+        $shortcode = $this->extractShortcode($targetUrl);
+
+        if (!$shortcode) {
+            try {
+                $res = Http::withHeaders(['User-Agent' => self::USER_AGENT])
+                    ->timeout(12)
+                    ->get($targetUrl);
+                $effectiveUrl = (string) ($res->effectiveUri() ?? '');
+                $shortcode = $this->extractShortcode($effectiveUrl);
+            } catch (\Throwable) {
+                // ignore redirect lookup errors
+            }
+        }
+
+        if (!$shortcode) {
+            return [
+                'ok' => false,
+                'status' => 400,
+                'error' => 'Tidak dapat menemukan kode postingan Instagram. Pastikan tautan mengarah ke Post, Reel, atau Foto publik.',
+            ];
+        }
+
+        $post = $this->tryGraphql($shortcode)
+            ?? $this->tryEmbed($shortcode)
+            ?? $this->tryOpenGraph($shortcode);
+
+        if (!$post) {
+            return [
+                'ok' => false,
+                'status' => 404,
+                'error' => 'Media tidak ditemukan, akun bersifat privat, atau Instagram sedang membatasi akses sementara. Coba lagi beberapa saat.',
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'status' => 200,
+            'engine' => 'laravel',
+            'data' => $post,
+        ];
+    }
+
+    private function tryGraphql(string $shortcode): ?array
+    {
+        $variables = json_encode([
+            'shortcode' => $shortcode,
+            'fetch_tagged_user_count' => null,
+            'hoisted_comment_id' => null,
+            'hoisted_reply_id' => null,
+        ]);
+
+        foreach (self::GRAPHQL_DOC_IDS as $docId) {
+            try {
+                $resp = Http::asForm()
+                    ->timeout(15)
+                    ->withHeaders([
+                        'User-Agent' => self::USER_AGENT,
+                        'Accept' => '*/*',
+                        'Accept-Language' => 'en-US,en;q=0.9',
+                        'Origin' => 'https://www.instagram.com',
+                        'Referer' => "https://www.instagram.com/p/{$shortcode}/",
+                        'Sec-Fetch-Dest' => 'empty',
+                        'Sec-Fetch-Mode' => 'cors',
+                        'Sec-Fetch-Site' => 'same-origin',
+                        'X-IG-App-ID' => self::IG_APP_ID,
+                        'X-FB-LSD' => 'AVqbxe3J_YA',
+                        'X-ASBD-ID' => '129477',
+                    ])
+                    ->post('https://www.instagram.com/graphql/query', [
+                        'av' => '0',
+                        '__d' => 'www',
+                        '__user' => '0',
+                        '__a' => '1',
+                        '__req' => '3',
+                        'lsd' => 'AVqbxe3J_YA',
+                        'fb_api_caller_class' => 'RelayModern',
+                        'fb_api_req_friendly_name' => 'PolarisPostActionLoadPostQueryQuery',
+                        'variables' => $variables,
+                        'server_timestamps' => 'true',
+                        'doc_id' => $docId,
+                    ]);
+
+                if (!$resp->successful()) {
+                    continue;
+                }
+
+                $json = $resp->json();
+                $media = $json['data']['xdt_shortcode_media'] ?? $json['data']['shortcode_media'] ?? null;
+                if (is_array($media)) {
+                    $parsed = $this->parseShortcodeMedia($shortcode, $media);
+                    if ($parsed) {
+                        return $parsed;
+                    }
+                }
+            } catch (\Throwable) {
+                continue;
+            }
+        }
+
+        return null;
+    }
+
+    private function tryEmbed(string $shortcode): ?array
+    {
+        try {
+            $resp = Http::timeout(15)
+                ->withHeaders([
+                    'User-Agent' => self::USER_AGENT,
+                    'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                    'Accept-Language' => 'en-US,en;q=0.9',
+                ])
+                ->get("https://www.instagram.com/p/{$shortcode}/embed/captioned/");
+
+            if (!$resp->successful()) {
+                return null;
+            }
+
+            $html = $resp->body();
+
+            foreach (['"shortcode_media":', '\"shortcode_media\":'] as $marker) {
+                $pos = strpos($html, $marker);
+                if ($pos !== false) {
+                    $after = substr($html, $pos + strlen($marker));
+                    $candidate = str_starts_with($marker, '\\')
+                        ? str_replace(['\"', '\\\\'], ['"', '\\'], $after)
+                        : $after;
+
+                    $bracePos = strpos($candidate, '{');
+                    if ($bracePos !== false) {
+                        $slice = $this->extractBalancedJson($candidate, $bracePos);
+                        if ($slice !== null) {
+                            $media = json_decode($slice, true);
+                            if (is_array($media)) {
+                                $parsed = $this->parseShortcodeMedia($shortcode, $media);
+                                if ($parsed) {
+                                    return $parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            $username = 'instagram';
+            if (preg_match('/class="UsernameText"[^>]*>([^<]+)</', $html, $m)) {
+                $username = trim($m[1]);
+            }
+
+            $thumb = '';
+            if (preg_match('/class="EmbeddedMediaImage"[^>]*src="(https:[^"]+)"/', $html, $m)) {
+                $thumb = $this->unescape($m[1]);
+            }
+
+            if (preg_match('/"video_url"\s*:\s*"(https:[^"]+)"/', $html, $m)) {
+                $videoUrl = $this->unescape($m[1]);
+                return [
+                    'shortcode' => $shortcode,
+                    'media_type' => 'video',
+                    'caption' => '',
+                    'thumbnail' => $thumb,
+                    'author' => ['username' => $username, 'full_name' => $username, 'avatar' => ''],
+                    'stats' => ['likes' => 0, 'comments' => 0, 'views' => 0],
+                    'items' => [[
+                        'type' => 'video',
+                        'url' => $videoUrl,
+                        'thumbnail' => $thumb,
+                        'width' => 0,
+                        'height' => 0,
+                    ]],
+                ];
+            }
+
+            if ($thumb !== '') {
+                return [
+                    'shortcode' => $shortcode,
+                    'media_type' => 'photo',
+                    'caption' => '',
+                    'thumbnail' => $thumb,
+                    'author' => ['username' => $username, 'full_name' => $username, 'avatar' => ''],
+                    'stats' => ['likes' => 0, 'comments' => 0, 'views' => 0],
+                    'items' => [[
+                        'type' => 'photo',
+                        'url' => $thumb,
+                        'thumbnail' => $thumb,
+                        'width' => 0,
+                        'height' => 0,
+                    ]],
+                ];
+            }
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return null;
+    }
+
+    private function tryOpenGraph(string $shortcode): ?array
+    {
+        try {
+            $resp = Http::timeout(15)
+                ->withHeaders([
+                    'User-Agent' => self::USER_AGENT,
+                    'Accept' => 'text/html,application/xhtml+xml',
+                ])
+                ->get("https://www.instagram.com/p/{$shortcode}/");
+
+            if (!$resp->successful()) {
+                return null;
+            }
+
+            $html = $resp->body();
+            $ogVideo = preg_match('/<meta[^>]+property="og:video"[^>]+content="([^"]+)"/', $html, $mv) ? $this->unescape($mv[1]) : null;
+            $ogImage = preg_match('/<meta[^>]+property="og:image"[^>]+content="([^"]+)"/', $html, $mi) ? $this->unescape($mi[1]) : null;
+            $ogDesc = preg_match('/<meta[^>]+property="og:description"[^>]+content="([^"]+)"/', $html, $md) ? $this->unescape($md[1]) : '';
+
+            if ($ogVideo) {
+                return [
+                    'shortcode' => $shortcode,
+                    'media_type' => 'video',
+                    'caption' => $ogDesc,
+                    'thumbnail' => $ogImage ?? '',
+                    'author' => ['username' => 'instagram', 'full_name' => 'Instagram', 'avatar' => ''],
+                    'stats' => ['likes' => 0, 'comments' => 0, 'views' => 0],
+                    'items' => [[
+                        'type' => 'video',
+                        'url' => $ogVideo,
+                        'thumbnail' => $ogImage ?? '',
+                        'width' => 0,
+                        'height' => 0,
+                    ]],
+                ];
+            }
+
+            if ($ogImage && !str_contains($ogImage, 'static.cdninstagram.com')) {
+                return [
+                    'shortcode' => $shortcode,
+                    'media_type' => 'photo',
+                    'caption' => $ogDesc,
+                    'thumbnail' => $ogImage,
+                    'author' => ['username' => 'instagram', 'full_name' => 'Instagram', 'avatar' => ''],
+                    'stats' => ['likes' => 0, 'comments' => 0, 'views' => 0],
+                    'items' => [[
+                        'type' => 'photo',
+                        'url' => $ogImage,
+                        'thumbnail' => $ogImage,
+                        'width' => 0,
+                        'height' => 0,
+                    ]],
+                ];
+            }
+        } catch (\Throwable) {
+            return null;
+        }
+
+        return null;
+    }
+
+    private function parseShortcodeMedia(string $shortcode, array $media): ?array
+    {
+        $items = [];
+
+        $edges = $media['edge_sidecar_to_children']['edges'] ?? null;
+        if (is_array($edges)) {
+            foreach ($edges as $edge) {
+                $node = $edge['node'] ?? null;
+                if (!is_array($node)) {
+                    continue;
+                }
+                $isVideo = (bool) ($node['is_video'] ?? false);
+                $displayUrl = (string) ($node['display_url'] ?? '');
+                $videoUrl = (string) ($node['video_url'] ?? '');
+                $width = (int) ($node['dimensions']['width'] ?? 0);
+                $height = (int) ($node['dimensions']['height'] ?? 0);
+
+                if ($isVideo && $videoUrl !== '') {
+                    $items[] = [
+                        'type' => 'video',
+                        'url' => $videoUrl,
+                        'thumbnail' => $displayUrl,
+                        'width' => $width,
+                        'height' => $height,
+                    ];
+                } elseif ($displayUrl !== '') {
+                    $items[] = [
+                        'type' => 'photo',
+                        'url' => $displayUrl,
+                        'thumbnail' => $displayUrl,
+                        'width' => $width,
+                        'height' => $height,
+                    ];
+                }
+            }
+        }
+
+        if (empty($items)) {
+            $isVideo = (bool) ($media['is_video'] ?? false);
+            $displayUrl = (string) ($media['display_url'] ?? $media['thumbnail_src'] ?? '');
+            $videoUrl = (string) ($media['video_url'] ?? '');
+            $width = (int) ($media['dimensions']['width'] ?? 0);
+            $height = (int) ($media['dimensions']['height'] ?? 0);
+
+            if ($isVideo && $videoUrl !== '') {
+                $items[] = [
+                    'type' => 'video',
+                    'url' => $videoUrl,
+                    'thumbnail' => $displayUrl,
+                    'width' => $width,
+                    'height' => $height,
+                ];
+            } elseif ($displayUrl !== '') {
+                $items[] = [
+                    'type' => 'photo',
+                    'url' => $displayUrl,
+                    'thumbnail' => $displayUrl,
+                    'width' => $width,
+                    'height' => $height,
+                ];
+            }
+        }
+
+        if (empty($items)) {
+            return null;
+        }
+
+        $username = (string) ($media['owner']['username'] ?? 'instagram');
+        $fullName = (string) ($media['owner']['full_name'] ?? '');
+
+        return [
+            'shortcode' => $shortcode,
+            'media_type' => count($items) > 1 ? 'carousel' : $items[0]['type'],
+            'caption' => trim((string) ($media['edge_media_to_caption']['edges'][0]['node']['text'] ?? '')),
+            'thumbnail' => (string) ($media['display_url'] ?? $media['thumbnail_src'] ?? $items[0]['thumbnail']),
+            'author' => [
+                'username' => $username,
+                'full_name' => $fullName !== '' ? $fullName : $username,
+                'avatar' => (string) ($media['owner']['profile_pic_url'] ?? ''),
+            ],
+            'stats' => [
+                'likes' => (int) ($media['edge_media_preview_like']['count'] ?? $media['edge_liked_by']['count'] ?? 0),
+                'comments' => (int) ($media['edge_media_to_parent_comment']['count'] ?? $media['edge_media_to_comment']['count'] ?? $media['edge_media_preview_comment']['count'] ?? 0),
+                'views' => (int) ($media['video_play_count'] ?? $media['video_view_count'] ?? 0),
+            ],
+            'items' => $items,
+        ];
+    }
+
+    private function extractBalancedJson(string $text, int $startIdx): ?string
+    {
+        $len = strlen($text);
+        if ($startIdx >= $len || $text[$startIdx] !== '{') {
+            return null;
+        }
+
+        $depth = 0;
+        $inString = false;
+        $escaped = false;
+
+        for ($i = $startIdx; $i < $len; $i++) {
+            $ch = $text[$i];
+            if ($inString) {
+                if ($escaped) {
+                    $escaped = false;
+                } elseif ($ch === '\\') {
+                    $escaped = true;
+                } elseif ($ch === '"') {
+                    $inString = false;
+                }
+                continue;
+            }
+
+            if ($ch === '"') {
+                $inString = true;
+            } elseif ($ch === '{') {
+                $depth++;
+            } elseif ($ch === '}') {
+                $depth--;
+                if ($depth === 0) {
+                    return substr($text, $startIdx, $i - $startIdx + 1);
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function unescape(string $value): string
+    {
+        $decoded = html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        return str_replace(['\u0026', '\/'], ['&', '/'], $decoded);
+    }
+}
