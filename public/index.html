@@ -37,7 +37,7 @@
         <p class="eyebrow">Tanpa Watermark · Kualitas Asli</p>
         <h1 class="headline">Unduh video &amp; foto IG<br />dengan satu klik.</h1>
         <p class="subhead">
-          Tempel tautan Reels, Post video, Foto, atau Carousel Instagram publik untuk menyimpan media jernih tanpa tanda air.
+          Tempel tautan Reels, Post video, Foto, Carousel, atau Story Instagram publik untuk menyimpan media jernih tanpa tanda air.
         </p>
 
         <form id="resolve-form" class="input-shell" novalidate>
@@ -54,7 +54,7 @@
             inputmode="url"
             autocomplete="off"
             spellcheck="false"
-            placeholder="Tempel tautan Instagram (instagram.com/reel/... atau /p/...)..."
+            placeholder="Tempel tautan Instagram (/reel/..., /p/..., atau /stories/...)..."
             aria-label="Tautan video atau foto Instagram"
             required
           />

@@ -90,6 +90,276 @@ fn is_valid_instagram_url(input: &str) -> bool {
         || lower.ends_with(".instagr.am")
 }
 
+fn extract_story_target(input: &str) -> Option<(String, Option<String>)> {
+    let parsed = Url::parse(input).ok()?;
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for i in 0..segments.len() {
+        if segments[i].eq_ignore_ascii_case("stories") && i + 1 < segments.len() {
+            let username = segments[i + 1].trim();
+            if username.is_empty() {
+                return None;
+            }
+            let story_id = segments
+                .get(i + 2)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                .map(|s| s.to_string());
+            return Some((username.to_string(), story_id));
+        }
+    }
+    None
+}
+
+fn parse_story_item(item: &Value) -> Option<MediaItemOut> {
+    let thumb = item
+        .pointer("/image_versions2/candidates/0/url")
+        .and_then(|v| v.as_str())
+        .map(clean_media_url)
+        .unwrap_or_default();
+
+    if let Some(video) = item.pointer("/video_versions/0") {
+        if let Some(video_url) = video.get("url").and_then(|v| v.as_str()).map(clean_media_url) {
+            if !video_url.is_empty() {
+                let width = video.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                let height = video.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                return Some(MediaItemOut {
+                    item_type: "video".to_string(),
+                    url: video_url,
+                    thumbnail: thumb,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+
+    if !thumb.is_empty() {
+        let width = item
+            .pointer("/image_versions2/candidates/0/width")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let height = item
+            .pointer("/image_versions2/candidates/0/height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        return Some(MediaItemOut {
+            item_type: "photo".to_string(),
+            url: thumb.clone(),
+            thumbnail: thumb,
+            width,
+            height,
+        });
+    }
+
+    None
+}
+
+async fn resolve_story(
+    client: &reqwest::Client,
+    username: &str,
+    story_id: Option<&str>,
+    session_id: &str,
+) -> Result<ResolvedPost, (u16, String)> {
+    let cookie_header = format!("sessionid={}", session_id);
+    let is_highlight = username.eq_ignore_ascii_case("highlights");
+
+    let (reel_id, mut author_username, mut author_full_name, mut author_avatar) = if is_highlight {
+        let Some(hid) = story_id else {
+            return Err((400, "ID Highlight Instagram tidak ditemukan di tautan.".to_string()));
+        };
+        (
+            format!("highlight:{}", hid),
+            "instagram".to_string(),
+            "Instagram Highlight".to_string(),
+            String::new(),
+        )
+    } else {
+        let profile_url = format!(
+            "https://www.instagram.com/api/v1/users/web_profile_info/?username={}",
+            username
+        );
+        let prof_resp = client
+            .get(&profile_url)
+            .header("Accept", "*/*")
+            .header("X-IG-App-ID", IG_APP_ID)
+            .header("Cookie", &cookie_header)
+            .header("Referer", format!("https://www.instagram.com/{}/", username))
+            .send()
+            .await
+            .map_err(|_| (502, "Gagal menghubungi server Instagram untuk profil Story.".to_string()))?;
+
+        if prof_resp.status().as_u16() == 401 || prof_resp.status().as_u16() == 403 {
+            return Err((
+                401,
+                "Sesi IG_SESSION_ID tidak valid atau sudah kedaluwarsa. Perbarui cookie sessionid di Environment Variables.".to_string(),
+            ));
+        }
+
+        let prof_json: Value = prof_resp
+            .json()
+            .await
+            .map_err(|_| (502, "Respon profil Instagram tidak valid. Pastikan IG_SESSION_ID masih aktif.".to_string()))?;
+
+        let Some(user) = prof_json.pointer("/data/user") else {
+            return Err((404, format!("Akun @{} tidak ditemukan atau bersifat privat.", username)));
+        };
+
+        let uid = user
+            .get("id")
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        if uid.is_empty() {
+            return Err((404, format!("ID akun @{} tidak ditemukan.", username)));
+        }
+
+        let uname = user
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or(username)
+            .to_string();
+        let fname = user
+            .get("full_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&uname)
+            .to_string();
+        let avatar = clean_media_url(
+            user.get("profile_pic_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
+
+        (uid, uname, fname, avatar)
+    };
+
+    let reels_url = format!(
+        "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids={}",
+        reel_id
+    );
+    let reels_resp = client
+        .get(&reels_url)
+        .header("Accept", "*/*")
+        .header("X-IG-App-ID", IG_APP_ID)
+        .header("Cookie", &cookie_header)
+        .header("Referer", "https://www.instagram.com/")
+        .send()
+        .await
+        .map_err(|_| (502, "Gagal mengambil data Story dari Instagram.".to_string()))?;
+
+    if reels_resp.status().as_u16() == 401 || reels_resp.status().as_u16() == 403 {
+        return Err((
+            401,
+            "Sesi IG_SESSION_ID ditolak atau sudah kedaluwarsa. Perbarui cookie sessionid kamu.".to_string(),
+        ));
+    }
+
+    let reels_json: Value = reels_resp
+        .json()
+        .await
+        .map_err(|_| (502, "Data Story Instagram tidak dapat dibaca.".to_string()))?;
+
+    let reel = reels_json
+        .pointer("/reels_media/0")
+        .or_else(|| reels_json.get("reels").and_then(|r| r.get(&reel_id)));
+
+    let Some(reel_obj) = reel else {
+        return Err((
+            404,
+            "Story tidak ditemukan, sudah kedaluwarsa (>24 jam), atau akun bersifat privat.".to_string(),
+        ));
+    };
+
+    if is_highlight {
+        if let Some(u) = reel_obj.get("user") {
+            if let Some(un) = u.get("username").and_then(|v| v.as_str()) {
+                author_username = un.to_string();
+            }
+            if let Some(fnm) = u.get("full_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                author_full_name = fnm.to_string();
+            }
+            if let Some(av) = u.get("profile_pic_url").and_then(|v| v.as_str()) {
+                author_avatar = clean_media_url(av);
+            }
+        }
+    }
+
+    let raw_items = reel_obj
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    if raw_items.is_empty() {
+        return Err((404, "Tidak ada Story aktif yang tersedia untuk akun ini.".to_string()));
+    }
+
+    let mut matched_items: Vec<MediaItemOut> = Vec::new();
+    if !is_highlight {
+        if let Some(target_id) = story_id {
+            for item in &raw_items {
+                let pk = item
+                    .get("pk")
+                    .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+                    .unwrap_or_default();
+                let full_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if pk == target_id || full_id.starts_with(&format!("{}_", target_id)) {
+                    if let Some(parsed_item) = parse_story_item(item) {
+                        matched_items.push(parsed_item);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if matched_items.is_empty() {
+        for item in &raw_items {
+            if let Some(parsed_item) = parse_story_item(item) {
+                matched_items.push(parsed_item);
+            }
+        }
+    }
+
+    if matched_items.is_empty() {
+        return Err((404, "Media Story tidak ditemukan atau sudah kedaluwarsa.".to_string()));
+    }
+
+    let media_type = if matched_items.len() > 1 {
+        "carousel".to_string()
+    } else {
+        matched_items[0].item_type.clone()
+    };
+
+    let thumbnail = matched_items[0].thumbnail.clone();
+    let label = if is_highlight {
+        format!("Instagram Highlight (@{})", author_username)
+    } else {
+        format!("Instagram Story (@{})", author_username)
+    };
+
+    Ok(ResolvedPost {
+        shortcode: story_id.unwrap_or(&author_username).to_string(),
+        media_type,
+        caption: label,
+        thumbnail,
+        author: AuthorOut {
+            username: author_username,
+            full_name: author_full_name,
+            avatar: author_avatar,
+        },
+        stats: StatsOut {
+            likes: 0,
+            comments: 0,
+            views: 0,
+        },
+        items: matched_items,
+    })
+}
+
 fn extract_shortcode(input: &str) -> Option<String> {
     let parsed = Url::parse(input).ok()?;
     let segments: Vec<&str> = parsed
@@ -665,6 +935,33 @@ async fn handler(req: Request) -> Result<Response<ResponseBody>, Error> {
         .cookie_store(true)
         .user_agent(USER_AGENT)
         .build()?;
+
+    // Cek apakah tautan adalah Instagram Story / Highlight
+    if let Some((story_user, story_id)) = extract_story_target(&target_url) {
+        let session_id = std::env::var("IG_SESSION_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        if session_id.is_empty() {
+            return error_json(
+                400,
+                "Unduh Instagram Story membutuhkan variabel IG_SESSION_ID di Environment Variables Vercel. Tambahkan cookie sessionid dari akun IG cadangan terlebih dahulu.",
+            );
+        }
+
+        match resolve_story(&client, &story_user, story_id.as_deref(), &session_id).await {
+            Ok(post) => {
+                let body = serde_json::to_string(&ApiResponse {
+                    ok: true,
+                    engine: "rust",
+                    data: post,
+                })?;
+                return json_response(200, body);
+            }
+            Err((status, msg)) => return error_json(status, &msg),
+        }
+    }
 
     // Resolve /share/... short links if shortcode is not directly in URL
     let shortcode = match extract_shortcode(&target_url) {

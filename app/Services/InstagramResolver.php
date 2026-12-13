@@ -77,8 +77,38 @@ class InstagramResolver
         return null;
     }
 
+    public function extractStoryTarget(string $url): ?array
+    {
+        $path = parse_url($url, PHP_URL_PATH) ?? '';
+        $segments = array_values(array_filter(explode('/', $path), fn ($s) => $s !== ''));
+
+        for ($i = 0; $i < count($segments); $i++) {
+            if (strtolower($segments[$i]) === 'stories' && isset($segments[$i + 1])) {
+                $username = trim($segments[$i + 1]);
+                if ($username === '') {
+                    return null;
+                }
+                $storyId = null;
+                if (isset($segments[$i + 2])) {
+                    $cand = trim($segments[$i + 2]);
+                    if ($cand !== '' && ctype_digit($cand)) {
+                        $storyId = $cand;
+                    }
+                }
+                return ['username' => $username, 'story_id' => $storyId];
+            }
+        }
+
+        return null;
+    }
+
     public function resolve(string $targetUrl): array
     {
+        $storyTarget = $this->extractStoryTarget($targetUrl);
+        if ($storyTarget !== null) {
+            return $this->resolveStory($storyTarget['username'], $storyTarget['story_id']);
+        }
+
         $shortcode = $this->extractShortcode($targetUrl);
 
         if (!$shortcode) {
@@ -119,6 +149,163 @@ class InstagramResolver
             'engine' => 'laravel',
             'data' => $post,
         ];
+    }
+
+    private function resolveStory(string $username, ?string $storyId): array
+    {
+        $sessionId = trim((string) env('IG_SESSION_ID', ''));
+        if ($sessionId === '') {
+            return [
+                'ok' => false,
+                'status' => 400,
+                'error' => 'Unduh Instagram Story membutuhkan variabel IG_SESSION_ID di .env lokal atau Environment Variables Vercel. Gunakan cookie sessionid dari akun IG cadangan.',
+            ];
+        }
+
+        $cookie = "sessionid={$sessionId}";
+        $isHighlight = strtolower($username) === 'highlights';
+        $authorUsername = $username;
+        $authorFullName = $username;
+        $authorAvatar = '';
+
+        try {
+            if ($isHighlight) {
+                if (!$storyId) {
+                    return ['ok' => false, 'status' => 400, 'error' => 'ID Highlight Instagram tidak ditemukan di tautan.'];
+                }
+                $reelId = "highlight:{$storyId}";
+                $authorUsername = 'instagram';
+                $authorFullName = 'Instagram Highlight';
+            } else {
+                $profResp = Http::timeout(15)
+                    ->withHeaders([
+                        'User-Agent' => self::USER_AGENT,
+                        'Accept' => '*/*',
+                        'X-IG-App-ID' => self::IG_APP_ID,
+                        'Cookie' => $cookie,
+                        'Referer' => "https://www.instagram.com/{$username}/",
+                    ])
+                    ->get("https://www.instagram.com/api/v1/users/web_profile_info/?username={$username}");
+
+                if (in_array($profResp->status(), [401, 403], true)) {
+                    return ['ok' => false, 'status' => 401, 'error' => 'Sesi IG_SESSION_ID tidak valid atau sudah kedaluwarsa. Perbarui cookie sessionid kamu.'];
+                }
+
+                $user = $profResp->json('data.user');
+                if (!is_array($user) || empty($user['id'])) {
+                    return ['ok' => false, 'status' => 404, 'error' => "Akun @{$username} tidak ditemukan atau bersifat privat."];
+                }
+
+                $reelId = (string) $user['id'];
+                $authorUsername = (string) ($user['username'] ?? $username);
+                $authorFullName = trim((string) ($user['full_name'] ?? '')) ?: $authorUsername;
+                $authorAvatar = $this->unescape((string) ($user['profile_pic_url'] ?? ''));
+            }
+
+            $reelsResp = Http::timeout(15)
+                ->withHeaders([
+                    'User-Agent' => self::USER_AGENT,
+                    'Accept' => '*/*',
+                    'X-IG-App-ID' => self::IG_APP_ID,
+                    'Cookie' => $cookie,
+                    'Referer' => 'https://www.instagram.com/',
+                ])
+                ->get("https://www.instagram.com/api/v1/feed/reels_media/?reel_ids={$reelId}");
+
+            if (in_array($reelsResp->status(), [401, 403], true)) {
+                return ['ok' => false, 'status' => 401, 'error' => 'Sesi IG_SESSION_ID ditolak atau sudah kedaluwarsa. Perbarui cookie sessionid kamu.'];
+            }
+
+            $json = $reelsResp->json();
+            $reel = $json['reels_media'][0] ?? $json['reels'][$reelId] ?? null;
+            if (!is_array($reel) || empty($reel['items'])) {
+                return ['ok' => false, 'status' => 404, 'error' => 'Story tidak ditemukan, sudah kedaluwarsa (>24 jam), atau akun bersifat privat.'];
+            }
+
+            if ($isHighlight && is_array($reel['user'] ?? null)) {
+                $authorUsername = (string) ($reel['user']['username'] ?? $authorUsername);
+                $authorFullName = trim((string) ($reel['user']['full_name'] ?? '')) ?: $authorUsername;
+                $authorAvatar = $this->unescape((string) ($reel['user']['profile_pic_url'] ?? ''));
+            }
+
+            $rawItems = $reel['items'];
+            $items = [];
+
+            if (!$isHighlight && $storyId !== null) {
+                foreach ($rawItems as $item) {
+                    $pk = (string) ($item['pk'] ?? '');
+                    $fullId = (string) ($item['id'] ?? '');
+                    if ($pk === $storyId || str_starts_with($fullId, "{$storyId}_")) {
+                        $parsed = $this->parseStoryItem($item);
+                        if ($parsed) {
+                            $items[] = $parsed;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (empty($items)) {
+                foreach ($rawItems as $item) {
+                    $parsed = $this->parseStoryItem($item);
+                    if ($parsed) {
+                        $items[] = $parsed;
+                    }
+                }
+            }
+
+            if (empty($items)) {
+                return ['ok' => false, 'status' => 404, 'error' => 'Media Story tidak ditemukan atau sudah kedaluwarsa.'];
+            }
+
+            return [
+                'ok' => true,
+                'status' => 200,
+                'engine' => 'laravel',
+                'data' => [
+                    'shortcode' => $storyId ?? $authorUsername,
+                    'media_type' => count($items) > 1 ? 'carousel' : $items[0]['type'],
+                    'caption' => ($isHighlight ? 'Instagram Highlight' : 'Instagram Story') . " (@{$authorUsername})",
+                    'thumbnail' => $items[0]['thumbnail'],
+                    'author' => [
+                        'username' => $authorUsername,
+                        'full_name' => $authorFullName,
+                        'avatar' => $authorAvatar,
+                    ],
+                    'stats' => ['likes' => 0, 'comments' => 0, 'views' => 0],
+                    'items' => $items,
+                ],
+            ];
+        } catch (\Throwable) {
+            return ['ok' => false, 'status' => 502, 'error' => 'Gagal menghubungi server Instagram untuk Story.'];
+        }
+    }
+
+    private function parseStoryItem(array $item): ?array
+    {
+        $thumb = $this->unescape((string) ($item['image_versions2']['candidates'][0]['url'] ?? ''));
+        $video = $item['video_versions'][0] ?? null;
+        if (is_array($video) && !empty($video['url'])) {
+            return [
+                'type' => 'video',
+                'url' => $this->unescape((string) $video['url']),
+                'thumbnail' => $thumb,
+                'width' => (int) ($video['width'] ?? 0),
+                'height' => (int) ($video['height'] ?? 0),
+            ];
+        }
+
+        if ($thumb !== '') {
+            return [
+                'type' => 'photo',
+                'url' => $thumb,
+                'thumbnail' => $thumb,
+                'width' => (int) ($item['image_versions2']['candidates'][0]['width'] ?? 0),
+                'height' => (int) ($item['image_versions2']['candidates'][0]['height'] ?? 0),
+            ];
+        }
+
+        return null;
     }
 
     private function tryGraphql(string $shortcode): ?array
