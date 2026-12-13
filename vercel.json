@@ -1,14 +1,13 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "outputDirectory": "public",
   "functions": {
-    "api/resolve.rs": {
-      "maxDuration": 30
-    },
-    "api/download.rs": {
+    "api/**/*.rs": {
       "maxDuration": 30
     }
   },
+  "rewrites": [
+    { "source": "/", "destination": "/index.html" }
+  ],
   "headers": [
     {
       "source": "/api/(.*)",
