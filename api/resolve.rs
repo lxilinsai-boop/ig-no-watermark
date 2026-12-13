@@ -436,6 +436,8 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
                 let video_url = clean_media_url(
                     node.get("video_url")
                         .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| node.pointer("/video_versions/0/url").and_then(|v| v.as_str()))
                         .unwrap_or(""),
                 );
                 let width = node
@@ -485,6 +487,8 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
             media
                 .get("video_url")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| media.pointer("/video_versions/0/url").and_then(|v| v.as_str()))
                 .unwrap_or(""),
         );
         let width = media
@@ -735,8 +739,8 @@ async fn try_embed(client: &reqwest::Client, shortcode: &str) -> Option<Resolved
         }
     }
 
-    // 2. Fallback: extract direct video_url or EmbeddedMediaImage from embed HTML
-    let video_re = Regex::new(r#""video_url"\s*:\s*"(https:[^"]+)""#).ok()?;
+    // 2. Fallback: extract direct video_url / playable_url or EmbeddedMediaImage from embed HTML
+    let video_re = Regex::new(r#"\\?"(?:video_url|playable_url)\\?"\s*:\s*\\?"(https:[^"\\]*(?:\\.[^"\\]*)*)\\?""#).ok()?;
     let img_re = Regex::new(r#"class="EmbeddedMediaImage"[^>]*src="(https:[^"]+)""#).ok()?;
     let user_re = Regex::new(r#"class="UsernameText"[^>]*>([^<]+)<"#).ok()?;
 
@@ -986,13 +990,42 @@ async fn handler(req: Request) -> Result<Response<ResponseBody>, Error> {
         }
     };
 
-    let resolved = if let Some(post) = try_graphql(&client, &shortcode).await {
-        Some(post)
-    } else if let Some(post) = try_embed(&client, &shortcode).await {
-        Some(post)
-    } else {
-        try_opengraph(&client, &shortcode).await
+    let is_reel_url = target_url.to_ascii_lowercase().contains("/reel/")
+        || target_url.to_ascii_lowercase().contains("/reels/")
+        || target_url.to_ascii_lowercase().contains("/tv/");
+
+    let mut resolved = try_graphql(&client, &shortcode).await;
+
+    // Jika link adalah Reel/Video tapi GraphQL hanya mengembalikan thumbnail (tanpa video_url),
+    // ambil video_url dari endpoint embed/OpenGraph lalu gabungkan dengan metadata GraphQL.
+    let needs_video_fallback = match &resolved {
+        None => true,
+        Some(post) => {
+            (is_reel_url || post.stats.views > 0)
+                && !post.items.iter().any(|item| item.item_type == "video")
+        }
     };
+
+    if needs_video_fallback {
+        let fallback = if let Some(post) = try_embed(&client, &shortcode).await {
+            Some(post)
+        } else {
+            try_opengraph(&client, &shortcode).await
+        };
+
+        match (&mut resolved, fallback) {
+            (Some(gql_post), Some(fb_post)) => {
+                if fb_post.items.iter().any(|item| item.item_type == "video") {
+                    gql_post.items = fb_post.items;
+                    gql_post.media_type = fb_post.media_type;
+                }
+            }
+            (None, fb) => {
+                resolved = fb;
+            }
+            _ => {}
+        }
+    }
 
     let Some(post) = resolved else {
         return error_json(

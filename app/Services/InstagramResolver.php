@@ -131,9 +131,27 @@ class InstagramResolver
             ];
         }
 
-        $post = $this->tryGraphql($shortcode)
-            ?? $this->tryEmbed($shortcode)
-            ?? $this->tryOpenGraph($shortcode);
+        $isReelUrl = str_contains(strtolower($targetUrl), '/reel/')
+            || str_contains(strtolower($targetUrl), '/reels/')
+            || str_contains(strtolower($targetUrl), '/tv/');
+
+        $post = $this->tryGraphql($shortcode);
+
+        $hasVideo = $post !== null && collect($post['items'])->contains(fn ($i) => ($i['type'] ?? '') === 'video');
+        $needsVideoFallback = $post === null || (($isReelUrl || ($post['stats']['views'] ?? 0) > 0) && !$hasVideo);
+
+        if ($needsVideoFallback) {
+            $fallback = $this->tryEmbed($shortcode) ?? $this->tryOpenGraph($shortcode);
+            if ($post !== null && $fallback !== null) {
+                $fbHasVideo = collect($fallback['items'])->contains(fn ($i) => ($i['type'] ?? '') === 'video');
+                if ($fbHasVideo) {
+                    $post['items'] = $fallback['items'];
+                    $post['media_type'] = $fallback['media_type'];
+                }
+            } elseif ($post === null) {
+                $post = $fallback;
+            }
+        }
 
         if (!$post) {
             return [
@@ -419,7 +437,7 @@ class InstagramResolver
                 $thumb = $this->unescape($m[1]);
             }
 
-            if (preg_match('/"video_url"\s*:\s*"(https:[^"]+)"/', $html, $m)) {
+            if (preg_match('/\\\\?"(?:video_url|playable_url)\\\\?"\s*:\s*\\\\?"(https:[^"\\\\]*(?:\\\\.[^"\\\\]*)*)\\\\?"/', $html, $m)) {
                 $videoUrl = $this->unescape($m[1]);
                 return [
                     'shortcode' => $shortcode,
@@ -536,7 +554,7 @@ class InstagramResolver
                 }
                 $isVideo = (bool) ($node['is_video'] ?? false);
                 $displayUrl = $this->unescape((string) ($node['display_url'] ?? ''));
-                $videoUrl = $this->unescape((string) ($node['video_url'] ?? ''));
+                $videoUrl = $this->unescape((string) (($node['video_url'] ?? '') ?: ($node['video_versions'][0]['url'] ?? '')));
                 $width = (int) ($node['dimensions']['width'] ?? 0);
                 $height = (int) ($node['dimensions']['height'] ?? 0);
 
@@ -563,7 +581,7 @@ class InstagramResolver
         if (empty($items)) {
             $isVideo = (bool) ($media['is_video'] ?? false);
             $displayUrl = $this->unescape((string) ($media['display_url'] ?? $media['thumbnail_src'] ?? ''));
-            $videoUrl = $this->unescape((string) ($media['video_url'] ?? ''));
+            $videoUrl = $this->unescape((string) (($media['video_url'] ?? '') ?: ($media['video_versions'][0]['url'] ?? '')));
             $width = (int) ($media['dimensions']['width'] ?? 0);
             $height = (int) ($media['dimensions']['height'] ?? 0);
 
