@@ -602,7 +602,121 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
     })
 }
 
-async fn try_graphql(client: &reqwest::Client, shortcode: &str) -> Option<ResolvedPost> {
+fn shortcode_to_media_id(shortcode: &str) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut id: u128 = 0;
+    for b in shortcode.bytes() {
+        let pos = ALPHABET.iter().position(|&c| c == b)? as u128;
+        id = id.checked_mul(64)?.checked_add(pos)?;
+    }
+    if id == 0 {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+async fn try_media_info_with_session(
+    client: &reqwest::Client,
+    shortcode: &str,
+    session_id: &str,
+) -> Option<ResolvedPost> {
+    let media_id = shortcode_to_media_id(shortcode)?;
+    let url = format!("https://www.instagram.com/api/v1/media/{}/info/", media_id);
+    let resp = client
+        .get(&url)
+        .header("Accept", "*/*")
+        .header("X-IG-App-ID", IG_APP_ID)
+        .header("Cookie", format!("sessionid={}", session_id))
+        .header("Referer", format!("https://www.instagram.com/p/{}/", shortcode))
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let json: Value = resp.json().await.ok()?;
+    let item = json.pointer("/items/0")?;
+
+    let mut items: Vec<MediaItemOut> = Vec::new();
+    if let Some(carousel) = item.get("carousel_media").and_then(|v| v.as_array()) {
+        for slide in carousel {
+            if let Some(parsed) = parse_story_item(slide) {
+                items.push(parsed);
+            }
+        }
+    }
+    if items.is_empty() {
+        if let Some(parsed) = parse_story_item(item) {
+            items.push(parsed);
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let media_type = if items.len() > 1 {
+        "carousel".to_string()
+    } else {
+        items[0].item_type.clone()
+    };
+
+    let username = item
+        .pointer("/user/username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("instagram")
+        .to_string();
+    let full_name = item
+        .pointer("/user/full_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&username)
+        .to_string();
+    let avatar = clean_media_url(
+        item.pointer("/user/profile_pic_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
+    let caption = item
+        .pointer("/caption/text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let likes = item.get("like_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    let comments = item.get("comment_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    let views = item
+        .get("play_count")
+        .or_else(|| item.get("view_count"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    Some(ResolvedPost {
+        shortcode: shortcode.to_string(),
+        media_type,
+        caption,
+        thumbnail: items[0].thumbnail.clone(),
+        author: AuthorOut {
+            username,
+            full_name,
+            avatar,
+        },
+        stats: StatsOut {
+            likes,
+            comments,
+            views,
+        },
+        items,
+    })
+}
+
+async fn try_graphql(
+    client: &reqwest::Client,
+    shortcode: &str,
+    session_id: Option<&str>,
+) -> Option<ResolvedPost> {
     let variables = serde_json::json!({
         "shortcode": shortcode,
         "fetch_tagged_user_count": Value::Null,
@@ -612,7 +726,7 @@ async fn try_graphql(client: &reqwest::Client, shortcode: &str) -> Option<Resolv
     .to_string();
 
     for doc_id in GRAPHQL_DOC_IDS {
-        let resp = client
+        let mut req_builder = client
             .post("https://www.instagram.com/graphql/query")
             .header("Accept", "*/*")
             .header("Accept-Language", "en-US,en;q=0.9")
@@ -623,7 +737,13 @@ async fn try_graphql(client: &reqwest::Client, shortcode: &str) -> Option<Resolv
             .header("Sec-Fetch-Site", "same-origin")
             .header("X-IG-App-ID", IG_APP_ID)
             .header("X-FB-LSD", "AVqbxe3J_YA")
-            .header("X-ASBD-ID", "129477")
+            .header("X-ASBD-ID", "129477");
+
+        if let Some(sid) = session_id {
+            req_builder = req_builder.header("Cookie", format!("sessionid={}", sid));
+        }
+
+        let resp = req_builder
             .form(&[
                 ("av", "0"),
                 ("__d", "www"),
@@ -990,11 +1110,29 @@ async fn handler(req: Request) -> Result<Response<ResponseBody>, Error> {
         }
     };
 
+    let session_id = std::env::var("IG_SESSION_ID")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let session_opt = if session_id.is_empty() {
+        None
+    } else {
+        Some(session_id.as_str())
+    };
+
     let is_reel_url = target_url.to_ascii_lowercase().contains("/reel/")
         || target_url.to_ascii_lowercase().contains("/reels/")
         || target_url.to_ascii_lowercase().contains("/tv/");
 
-    let mut resolved = try_graphql(&client, &shortcode).await;
+    let mut resolved = if let Some(sid) = session_opt {
+        if let Some(post) = try_media_info_with_session(&client, &shortcode, sid).await {
+            Some(post)
+        } else {
+            try_graphql(&client, &shortcode, Some(sid)).await
+        }
+    } else {
+        try_graphql(&client, &shortcode, None).await
+    };
 
     // Jika link adalah Reel/Video tapi GraphQL hanya mengembalikan thumbnail (tanpa video_url),
     // ambil video_url dari endpoint embed/OpenGraph lalu gabungkan dengan metadata GraphQL.

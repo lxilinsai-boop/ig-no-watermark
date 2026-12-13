@@ -131,11 +131,14 @@ class InstagramResolver
             ];
         }
 
+        $sessionId = trim((string) env('IG_SESSION_ID', ''));
         $isReelUrl = str_contains(strtolower($targetUrl), '/reel/')
             || str_contains(strtolower($targetUrl), '/reels/')
             || str_contains(strtolower($targetUrl), '/tv/');
 
-        $post = $this->tryGraphql($shortcode);
+        $post = $sessionId !== ''
+            ? ($this->tryMediaInfoWithSession($shortcode, $sessionId) ?? $this->tryGraphql($shortcode, $sessionId))
+            : $this->tryGraphql($shortcode, null);
 
         $hasVideo = $post !== null && collect($post['items'])->contains(fn ($i) => ($i['type'] ?? '') === 'video');
         $needsVideoFallback = $post === null || (($isReelUrl || ($post['stats']['views'] ?? 0) > 0) && !$hasVideo);
@@ -326,7 +329,105 @@ class InstagramResolver
         return null;
     }
 
-    private function tryGraphql(string $shortcode): ?array
+    private function shortcodeToMediaId(string $shortcode): ?string
+    {
+        $alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+        $id = '0';
+        $len = strlen($shortcode);
+        for ($i = 0; $i < $len; $i++) {
+            $pos = strpos($alphabet, $shortcode[$i]);
+            if ($pos === false) {
+                return null;
+            }
+            $carry = $pos;
+            $digits = str_split(strrev($id));
+            $out = '';
+            foreach ($digits as $d) {
+                $val = ((int) $d) * 64 + $carry;
+                $out .= (string) ($val % 10);
+                $carry = intdiv($val, 10);
+            }
+            while ($carry > 0) {
+                $out .= (string) ($carry % 10);
+                $carry = intdiv($carry, 10);
+            }
+            $id = ltrim(strrev($out), '0') ?: '0';
+        }
+        return $id === '0' ? null : $id;
+    }
+
+    private function tryMediaInfoWithSession(string $shortcode, string $sessionId): ?array
+    {
+        $mediaId = $this->shortcodeToMediaId($shortcode);
+        if (!$mediaId) {
+            return null;
+        }
+
+        try {
+            $resp = Http::timeout(15)
+                ->withHeaders([
+                    'User-Agent' => self::USER_AGENT,
+                    'Accept' => '*/*',
+                    'X-IG-App-ID' => self::IG_APP_ID,
+                    'Cookie' => "sessionid={$sessionId}",
+                    'Referer' => "https://www.instagram.com/p/{$shortcode}/",
+                ])
+                ->get("https://www.instagram.com/api/v1/media/{$mediaId}/info/");
+
+            if (!$resp->successful()) {
+                return null;
+            }
+
+            $item = $resp->json('items.0');
+            if (!is_array($item)) {
+                return null;
+            }
+
+            $items = [];
+            if (is_array($item['carousel_media'] ?? null)) {
+                foreach ($item['carousel_media'] as $slide) {
+                    $parsed = $this->parseStoryItem($slide);
+                    if ($parsed) {
+                        $items[] = $parsed;
+                    }
+                }
+            }
+            if (empty($items)) {
+                $parsed = $this->parseStoryItem($item);
+                if ($parsed) {
+                    $items[] = $parsed;
+                }
+            }
+            if (empty($items)) {
+                return null;
+            }
+
+            $username = (string) ($item['user']['username'] ?? 'instagram');
+            $fullName = trim((string) ($item['user']['full_name'] ?? '')) ?: $username;
+
+            return [
+                'shortcode' => $shortcode,
+                'media_type' => count($items) > 1 ? 'carousel' : $items[0]['type'],
+                'caption' => trim((string) ($item['caption']['text'] ?? '')),
+                'thumbnail' => $items[0]['thumbnail'],
+                'author' => [
+                    'username' => $username,
+                    'full_name' => $fullName,
+                    'avatar' => $this->unescape((string) ($item['user']['profile_pic_url'] ?? '')),
+                ],
+                'stats' => [
+                    'likes' => (int) ($item['like_count'] ?? 0),
+                    'comments' => (int) ($item['comment_count'] ?? 0),
+                    'views' => (int) ($item['play_count'] ?? $item['view_count'] ?? 0),
+                ],
+                'items' => $items,
+            ];
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function tryGraphql(string $shortcode, ?string $sessionId = null): ?array
     {
         $variables = json_encode([
             'shortcode' => $shortcode,
@@ -337,21 +438,26 @@ class InstagramResolver
 
         foreach (self::GRAPHQL_DOC_IDS as $docId) {
             try {
+                $headers = [
+                    'User-Agent' => self::USER_AGENT,
+                    'Accept' => '*/*',
+                    'Accept-Language' => 'en-US,en;q=0.9',
+                    'Origin' => 'https://www.instagram.com',
+                    'Referer' => "https://www.instagram.com/p/{$shortcode}/",
+                    'Sec-Fetch-Dest' => 'empty',
+                    'Sec-Fetch-Mode' => 'cors',
+                    'Sec-Fetch-Site' => 'same-origin',
+                    'X-IG-App-ID' => self::IG_APP_ID,
+                    'X-FB-LSD' => 'AVqbxe3J_YA',
+                    'X-ASBD-ID' => '129477',
+                ];
+                if ($sessionId !== null && $sessionId !== '') {
+                    $headers['Cookie'] = "sessionid={$sessionId}";
+                }
+
                 $resp = Http::asForm()
                     ->timeout(15)
-                    ->withHeaders([
-                        'User-Agent' => self::USER_AGENT,
-                        'Accept' => '*/*',
-                        'Accept-Language' => 'en-US,en;q=0.9',
-                        'Origin' => 'https://www.instagram.com',
-                        'Referer' => "https://www.instagram.com/p/{$shortcode}/",
-                        'Sec-Fetch-Dest' => 'empty',
-                        'Sec-Fetch-Mode' => 'cors',
-                        'Sec-Fetch-Site' => 'same-origin',
-                        'X-IG-App-ID' => self::IG_APP_ID,
-                        'X-FB-LSD' => 'AVqbxe3J_YA',
-                        'X-ASBD-ID' => '129477',
-                    ])
+                    ->withHeaders($headers)
                     ->post('https://www.instagram.com/graphql/query', [
                         'av' => '0',
                         '__d' => 'www',
