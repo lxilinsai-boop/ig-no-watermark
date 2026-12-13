@@ -46,6 +46,13 @@ class InstagramController extends Controller
     public function download(Request $request)
     {
         $mediaUrl = trim((string) $request->query('url', ''));
+        for ($i = 0; $i < 3; $i++) {
+            $next = str_replace(['\\\\u0026', '\\u0026', '\\\\/', '\\/', '&amp;'], ['&', '&', '/', '/', '&'], $mediaUrl);
+            if ($next === $mediaUrl) {
+                break;
+            }
+            $mediaUrl = $next;
+        }
         $filename = trim((string) $request->query('filename', ''));
         $kind = strtolower(trim((string) $request->query('type', 'video')));
         $mode = strtolower(trim((string) $request->query('mode', 'download')));
@@ -81,6 +88,9 @@ class InstagramController extends Controller
                 ->get($mediaUrl);
 
             if (!$upstream->successful()) {
+                if ($mode !== 'preview') {
+                    return redirect()->away($mediaUrl);
+                }
                 return response('File media tidak tersedia atau tautan CDN kedaluwarsa.', 502);
             }
 

@@ -78,7 +78,22 @@ async fn handler(req: Request) -> Result<Response<ResponseBody>, Error> {
 
     for (k, v) in form_urlencoded::parse(query.as_bytes()) {
         match k.as_ref() {
-            "url" => media_url = v.trim().to_string(),
+            "url" => {
+                let mut u = v.trim().to_string();
+                for _ in 0..3 {
+                    let next = u
+                        .replace("\\\\u0026", "&")
+                        .replace("\\u0026", "&")
+                        .replace("\\\\/", "/")
+                        .replace("\\/", "/")
+                        .replace("&amp;", "&");
+                    if next == u {
+                        break;
+                    }
+                    u = next;
+                }
+                media_url = u;
+            }
             "filename" => filename = v.trim().to_string(),
             "type" => kind = v.trim().to_ascii_lowercase(),
             "mode" => mode = v.trim().to_ascii_lowercase(),
@@ -116,6 +131,13 @@ async fn handler(req: Request) -> Result<Response<ResponseBody>, Error> {
     };
 
     if !upstream.status().is_success() {
+        if mode != "preview" {
+            return Ok(Response::builder()
+                .status(302)
+                .header("location", media_url)
+                .header("cache-control", "no-store")
+                .body(ResponseBody::from(""))?);
+        }
         return text_error(502, "File media tidak tersedia atau tautan CDN kedaluwarsa.");
     }
 

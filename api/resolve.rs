@@ -115,15 +115,33 @@ fn extract_shortcode(input: &str) -> Option<String> {
 }
 
 fn unescape_html(input: &str) -> String {
-    input
+    let mut out = input
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
         .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("\\u0026", "&")
-        .replace("\\/", "/")
+        .replace("&gt;", ">");
+    for _ in 0..3 {
+        let next = out
+            .replace("\\\\u0026", "&")
+            .replace("\\u0026", "&")
+            .replace("\\\\/", "/")
+            .replace("\\/", "/");
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
+fn clean_media_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    unescape_html(trimmed)
 }
 
 fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost> {
@@ -140,16 +158,16 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
                     .get("is_video")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let display_url = node
-                    .get("display_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let video_url = node
-                    .get("video_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let display_url = clean_media_url(
+                    node.get("display_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                );
+                let video_url = clean_media_url(
+                    node.get("video_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(""),
+                );
                 let width = node
                     .pointer("/dimensions/width")
                     .and_then(|v| v.as_u64())
@@ -186,17 +204,19 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
             .get("is_video")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let display_url = media
-            .get("display_url")
-            .and_then(|v| v.as_str())
-            .or_else(|| media.get("thumbnail_src").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string();
-        let video_url = media
-            .get("video_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let display_url = clean_media_url(
+            media
+                .get("display_url")
+                .and_then(|v| v.as_str())
+                .or_else(|| media.get("thumbnail_src").and_then(|v| v.as_str()))
+                .unwrap_or(""),
+        );
+        let video_url = clean_media_url(
+            media
+                .get("video_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
         let width = media
             .pointer("/dimensions/width")
             .and_then(|v| v.as_u64())
@@ -239,7 +259,8 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
         .get("display_url")
         .and_then(|v| v.as_str())
         .or_else(|| media.get("thumbnail_src").and_then(|v| v.as_str()))
-        .map(|s| s.to_string())
+        .map(clean_media_url)
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| items[0].thumbnail.clone());
 
     let caption = media
@@ -262,11 +283,12 @@ fn parse_shortcode_media(shortcode: &str, media: &Value) -> Option<ResolvedPost>
         .unwrap_or(&username)
         .to_string();
 
-    let avatar = media
-        .pointer("/owner/profile_pic_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let avatar = clean_media_url(
+        media
+            .pointer("/owner/profile_pic_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
 
     let likes = media
         .pointer("/edge_media_preview_like/count")

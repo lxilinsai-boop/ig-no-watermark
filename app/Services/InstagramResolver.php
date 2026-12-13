@@ -348,8 +348,8 @@ class InstagramResolver
                     continue;
                 }
                 $isVideo = (bool) ($node['is_video'] ?? false);
-                $displayUrl = (string) ($node['display_url'] ?? '');
-                $videoUrl = (string) ($node['video_url'] ?? '');
+                $displayUrl = $this->unescape((string) ($node['display_url'] ?? ''));
+                $videoUrl = $this->unescape((string) ($node['video_url'] ?? ''));
                 $width = (int) ($node['dimensions']['width'] ?? 0);
                 $height = (int) ($node['dimensions']['height'] ?? 0);
 
@@ -375,8 +375,8 @@ class InstagramResolver
 
         if (empty($items)) {
             $isVideo = (bool) ($media['is_video'] ?? false);
-            $displayUrl = (string) ($media['display_url'] ?? $media['thumbnail_src'] ?? '');
-            $videoUrl = (string) ($media['video_url'] ?? '');
+            $displayUrl = $this->unescape((string) ($media['display_url'] ?? $media['thumbnail_src'] ?? ''));
+            $videoUrl = $this->unescape((string) ($media['video_url'] ?? ''));
             $width = (int) ($media['dimensions']['width'] ?? 0);
             $height = (int) ($media['dimensions']['height'] ?? 0);
 
@@ -410,11 +410,11 @@ class InstagramResolver
             'shortcode' => $shortcode,
             'media_type' => count($items) > 1 ? 'carousel' : $items[0]['type'],
             'caption' => trim((string) ($media['edge_media_to_caption']['edges'][0]['node']['text'] ?? '')),
-            'thumbnail' => (string) ($media['display_url'] ?? $media['thumbnail_src'] ?? $items[0]['thumbnail']),
+            'thumbnail' => $this->unescape((string) ($media['display_url'] ?? $media['thumbnail_src'] ?? $items[0]['thumbnail'])),
             'author' => [
                 'username' => $username,
                 'full_name' => $fullName !== '' ? $fullName : $username,
-                'avatar' => (string) ($media['owner']['profile_pic_url'] ?? ''),
+                'avatar' => $this->unescape((string) ($media['owner']['profile_pic_url'] ?? '')),
             ],
             'stats' => [
                 'likes' => (int) ($media['edge_media_preview_like']['count'] ?? $media['edge_liked_by']['count'] ?? 0),
@@ -467,6 +467,13 @@ class InstagramResolver
     private function unescape(string $value): string
     {
         $decoded = html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-        return str_replace(['\u0026', '\/'], ['&', '/'], $decoded);
+        for ($i = 0; $i < 3; $i++) {
+            $next = str_replace(['\\\\u0026', '\\u0026', '\\\\/', '\\/'], ['&', '&', '/', '/'], $decoded);
+            if ($next === $decoded) {
+                break;
+            }
+            $decoded = $next;
+        }
+        return $decoded;
     }
 }
